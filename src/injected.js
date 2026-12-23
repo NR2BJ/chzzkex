@@ -487,13 +487,56 @@
   const textDecoderPrototype = globalThis.TextDecoder?.prototype;
   const nativeTextDecoderDecode = textDecoderPrototype?.decode;
 
+  // 개인 알림 원문과 수령 ID는 페이지 밖으로 보내지 않는다.
+  let hourlyClaim = null;
+  let clickedPower = null;
+  function powerEvent(channelId, kind, code = null) {
+    if (!settings.comparePower || location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
+    window.postMessage({ source: MESSAGE_SOURCE, type: "power-event", channelId, kind, code }, "*");
+  }
+
+  function observePowerSave(message) {
+    const { channelId, data } = message;
+    if (message.subType !== "SAVE" || !channelId || location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
+    if (data?.claimType === "WATCH_5_MIN") powerEvent(channelId, "five");
+    if (data?.claimType !== "WATCH_1_HOUR" || !data.claimId) return;
+    const id = String(data.claimId);
+    if (hourlyClaim?.id === id && hourlyClaim.channelId === channelId) return;
+    hourlyClaim = { channelId, id };
+    powerEvent(channelId, "hour");
+  }
+
+  document.addEventListener("click", (event) => {
+    if (!settings.comparePower || !event.target?.closest?.("button[data-cng-power-clicked]")) return;
+    clickedPower = { channelId: location.pathname.split("/")[2], at: Date.now() };
+  }, true);
+
+  function powerRequest(url, method) {
+    if (!settings.comparePower || !url.includes("/log-power/claims/") || String(method).toUpperCase() !== "PUT") return;
+    const match = /^https:\/\/api\.chzzk\.naver\.com\/service\/v[\d.]+\/channels\/([\w-]+)\/log-power\/claims\/([^/?#]+)/.exec(url);
+    if (!match) return;
+    const [, channelId, id] = match;
+    if (location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
+    const linked = hourlyClaim?.channelId === channelId && hourlyClaim.id === id;
+    if (!linked && !(clickedPower?.channelId === channelId && Date.now() - clickedPower.at < 2000)) return;
+    clickedPower = null;
+    powerEvent(channelId, "request");
+    return (status, body) => {
+      const httpOK = status >= 200 && status < 300;
+      const success = httpOK && body?.code === 200 && Number.isSafeInteger(body.content?.amount);
+      const failed = !httpOK || (Number.isInteger(body?.code) && body.code !== 200);
+      powerEvent(channelId, success ? "success" : failed ? "failure" : "unknown",
+        httpOK ? body?.code : status);
+    };
+  }
+
   if (typeof nativeJsonParse === "function") {
     Object.defineProperty(JSON, "parse", {
       value: new Proxy(nativeJsonParse, {
         apply(target, thisArg, args) {
-          return core.sanitizeParsedPayload(
-            Reflect.apply(target, thisArg, args)
-          );
+          const parsed = Reflect.apply(target, thisArg, args);
+          if (settings.comparePower && parsed?.type === "LOG_POWER") observePowerSave(parsed);
+          return core.sanitizeParsedPayload(parsed);
         }
       }),
       configurable: true,
@@ -565,6 +608,17 @@
         return jsonResponse(core.syntheticPayload(requestKind));
       }
 
+      const observe = url.includes("/log-power/claims/") && powerRequest(url, arguments[1]?.method ?? input?.method);
+      if (observe) {
+        try {
+          const response = await nativeFetch.apply(this, arguments);
+          response.clone().json().then(body => observe(response.status, body), () => observe(response.status));
+          return response;
+        } catch (error) {
+          observe(0);
+          throw error;
+        }
+      }
       const response = await nativeFetch.apply(this, arguments);
       if (!core.shouldRewrite(requestKind)) {
         return response;
@@ -721,7 +775,18 @@
   if (typeof nativeOpen === "function") {
     xhrPrototype.open = function patchedOpen(method, url) {
       const result = nativeOpen.apply(this, arguments);
-      const requestKind = core.classifyRequest(requestUrl(url));
+      const href = requestUrl(url);
+      const requestKind = core.classifyRequest(href);
+      const observe = powerRequest(href, method);
+      if (observe) {
+        this.addEventListener("loadend", () => {
+          let body;
+          try {
+            body = this.responseType === "json" ? this.response : nativeJsonParse(this.responseText);
+          } catch { /* 본문이 없는 경우 HTTP 상태만 기록한다. */ }
+          observe(this.status, body);
+        }, { once: true });
+      }
       xhrRequestKinds.set(this, requestKind);
       xhrRewriteCache.delete(this);
       if (shouldInstallXhrFacade(requestKind)) {

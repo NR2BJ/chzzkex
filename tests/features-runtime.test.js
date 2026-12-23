@@ -689,6 +689,7 @@ function createRuntime({
 
   return {
     BLIND_PLACEHOLDER,
+    context,
     FakeHTMLElement,
     addPlayer,
     addSidebarLink,
@@ -751,6 +752,29 @@ function createRuntime({
     }
   };
 }
+
+test("counts one appearance across repeated scans and distinguishes automatic clicks", () => {
+  const r = createRuntime();
+  r.dispatchSettings({autoClaimPower:true, comparePower:true});
+  const events = [];
+  r.context.postMessage = m => { if (m.type === "power-event") events.push(m.kind); };
+  let clicks = 0;
+  const button = { textContent:"통나무 파워 배달 완료 120 받기",dataset:{},
+    querySelector:()=>null,click(){ clicks++; } };
+  let buttons = [button];
+  const query = r.document.querySelectorAll.bind(r.document);
+  r.document.querySelectorAll = selector => selector === "button" ? buttons : query(selector);
+  r.runIntervals(2000);
+  r.runIntervals(2000);
+  assert.equal(clicks,1);
+  assert.deepEqual(events,["button","click"]);
+  buttons = [];
+  r.runIntervals(2000);
+  r.dispatchSettings({ autoClaimPower:false });
+  buttons = [button];
+  r.runIntervals(2000);
+  assert.deepEqual(events,["button","click","button"]);
+});
 
 function mountTimeline(runtime) {
   runtime.runIntervals(250);

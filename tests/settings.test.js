@@ -27,6 +27,8 @@ test("keeps one complete immutable settings definition", () => {
     "restoreBlindedMessages",
     "autoClaimPower",
     "autoResumeLive",
+    "recoverStalledLive",
+    "comparePower",
     "debug"
   ]);
   assert.equal(Object.isFrozen(config.DEFAULT_SETTINGS), true);

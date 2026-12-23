@@ -270,3 +270,58 @@ input[role="switch"]:focus-visible {
 .preset-setting.is-disabled .segmented label {
   cursor: default;
 }
+
+#powerReport {
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.power-select, #powerReport dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 8px;
+}
+
+.power-select select {
+  min-width: 0;
+  padding: 6px;
+  border: 1px solid #aebbb6;
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+
+#powerReport dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 700;
+}
+
+.power-counts {
+  width: 100%;
+  margin-top: 12px;
+  border-collapse: collapse;
+  text-align: right;
+}
+
+.power-counts th, .power-counts td {
+  padding: 4px 0;
+  border-bottom: 1px solid #dde4e1;
+}
+
+.power-counts th:first-child {
+  text-align: left;
+  font-weight: 500;
+}
+
+#powerReport #powerProblem {
+  color: #913047;
+}
+
+#powerReport p {
+  margin-top: 5px;
+  font-size: 13px;
+  color: #52605b;
+}

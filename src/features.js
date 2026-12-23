@@ -3461,8 +3461,16 @@
   };
 
   const powerClaim = {
+    visibleChannel: "",
+    report(kind) {
+      if (!settings.comparePower || !isLiveRoute()) return;
+      window.postMessage({ source: MESSAGE_SOURCE, type: "power-event",
+        channelId: channelIdFromLocation(), kind }, "*");
+    },
+
     isReadyButton(button) {
       const text = (button.textContent || "").trim();
+      if (/(?:100|120|200)\s*받기/.test(text) && button.querySelector("[class*='icon_power']")) return true;
       if (POWER_READY_TEXT.test(text)) {
         return true;
       }
@@ -3481,18 +3489,22 @@
     },
 
     tick() {
-      if (!settings.autoClaimPower) {
+      if (!isLiveRoute() || (!settings.autoClaimPower && !settings.comparePower)) {
+        this.visibleChannel = "";
         return;
       }
-      const buttons = Array.from(document.querySelectorAll("button:not([data-cng-power-clicked])"));
+      const buttons = Array.from(document.querySelectorAll("button")).filter(button => this.isReadyButton(button));
+      const channel = buttons.length ? channelIdFromLocation() : "";
+      if (channel && this.visibleChannel !== channel) this.report("button");
+      this.visibleChannel = channel;
+      if (!settings.autoClaimPower) return;
       for (const button of buttons) {
-        if (!this.isReadyButton(button) || button.disabled) {
-          continue;
-        }
+        if (button.disabled || button.dataset.cngPowerClicked) continue;
         button.dataset.cngPowerClicked = "true";
+        this.report("click");
         button.click();
         setTimeout(() => delete button.dataset.cngPowerClicked, 3000);
-        log("claimed log power");
+        log("clicked log power button");
       }
     },
 

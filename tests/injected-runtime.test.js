@@ -42,6 +42,39 @@ function hasUnexpectedXhrSurface(xhr, XhrClass) {
   );
 }
 
+test("observes only matching hourly PUT results without consuming the original body", async () => {
+  const { context } = createRuntime({fetchPayload:{code:200, content:{amount:182766}}});
+  context.location.pathname = "/live/channel";
+  const events = [];
+  context.postMessage = message => events.push(message);
+  function notice(claimType, channelId = "channel") {
+    context.notice = JSON.stringify({type:"LOG_POWER", subType:"SAVE", channelId, data:{claimType, claimId:"private-id"}});
+    vm.runInContext("JSON.parse(notice)", context);
+  }
+  notice("WATCH_5_MIN", "elsewhere");
+  notice("WATCH_5_MIN");
+  notice("WATCH_1_HOUR");
+  notice("WATCH_1_HOUR");
+  const base = "https://api.chzzk.naver.com/service/v1/channels/channel/log-power/claims/";
+  await context.fetch(base+"follow", {method:"PUT"});
+  const reply = await context.fetch(base+"private-id", {method:"PUT"});
+  assert.equal((await reply.json()).content.amount,182766);
+  await new Promise(setImmediate);
+  assert.deepEqual(events.map(e=>e.kind), ["five","hour","request","success"]);
+  assert.doesNotMatch(JSON.stringify(events), /private-id|182766/);
+  for (const [status,body,kind] of [[400,{code:400},"failure"], [200,{code:401},"failure"],
+    [200,{},"unknown"], [0,null,"failure"], [200,{code:200,content:{amount:0}},"success"]]) {
+    const xhr = new context.XMLHttpRequest();
+    let finish;
+    xhr.addEventListener = (name, fn) => { if (name === "loadend") finish = fn; };
+    xhr.open("PUT",base+"private-id");
+    xhr.status = status;
+    xhr._responseText = JSON.stringify(body);
+    finish();
+    assert.equal(events.at(-1).kind,kind);
+  }
+});
+
 function createRuntime(options = {}) {
   const listeners = new Map();
   const documentListeners = new Map();

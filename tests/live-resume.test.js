@@ -179,10 +179,10 @@ test("closing one channel does not stop checking another playing channel", async
   assert.ok(r.calls.messages.some(([id, message]) => id === 2 && message.type === "automation-tick"));
 });
 
-test("removes old diagnostics without polling balances or collecting new records", async () => {
+test("disabling comparison keeps automatic claims without collecting balances", async () => {
   const r = backgroundRuntime({ status: "OPEN", local: {
-    liveDiagnostics: { entries: [{ type: "sample" }] }, autoClaimPower: true
-  } });
+    liveDiagnostics: { entries: [{ type: "sample" }] }, autoClaimPower: true, comparePower: false
+  }, messageHandler: () => ({ channelId: "streamer", played: 60 }) });
   await flush();
   await r.tick();
   assert.equal(r.api.storage.local.data.liveDiagnostics, undefined);
@@ -336,7 +336,7 @@ test("a rapid new broadcast does not inherit the previous temporary tab mute", a
   assert.equal(r.tabMap.get(1).mutedInfo.muted, false);
 });
 
-function contentRuntime({ resume = { channelId: "streamer", token: "101:0" }, players = [] } = {}) {
+function contentRuntime({ resume = { channelId: "streamer", token: "101:0" }, players = [], clock = Date, query = () => null } = {}) {
   const messages = [], intervals = new Map(), listeners = new Map();
   const observers = [];
   const video = {
@@ -351,16 +351,19 @@ function contentRuntime({ resume = { channelId: "streamer", token: "101:0" }, pl
   const location = { pathname: "/live/streamer" };
   let videos = [video];
   const window = { addEventListener(name, fn) { listeners.set(name, fn); }, postMessage() {} };
+  const document = { visibilityState: "visible", hasFocus: () => false, querySelector: query,
+    querySelectorAll(selector) { return selector === "video" ? videos : players; },
+    addEventListener(name, fn) { listeners.set(name, fn); } };
   vm.runInNewContext(content, {
-    chrome: api, location, Date, console,
+    chrome: api, location, Date: clock, console,
     setInterval(fn) { const id = Symbol(); intervals.set(id, fn); return id; },
     clearInterval(id) { intervals.delete(id); },
     MutationObserver: class { constructor(fn) { this.fn = fn; observers.push(this); } observe() {} disconnect() { this.stopped = true; } },
     getComputedStyle: (node) => ({ visibility: node.visibility || "visible" }),
-    document: { visibilityState: "visible", querySelectorAll(selector) { return selector === "video" ? videos : players; }, addEventListener(name, fn) { listeners.set(name, fn); } },
+    document,
     window
   });
-  return { api, location, video, messages, intervals, observers, listeners, window, setVideos(next) { videos = next; } };
+  return { api, location, video, messages, intervals, observers, listeners, window, document, setVideos(next) { videos = next; } };
 }
 
 
@@ -439,4 +442,128 @@ test("waits for a late video element and tolerates blocked autoplay", async () =
   r.api.storage.onChanged.emit({ autoResumeLive: { newValue: false } }, "local");
   assert.equal(r.messages.at(-1).type, "resume-cancel");
   assert.equal(r.intervals.size, 0);
+});
+
+test("power estimates use completed intervals, including hourly claims at the selected tier", () => {
+  const { expectedPower } = require("../popup/power.js");
+  assert.deepEqual([299,300,3599,3600,3900].map(s => expectedPower(s,1)), [0,10,110,220,230]);
+  assert.equal(expectedPower(3600,1.2),264);
+  assert.equal(expectedPower(3600,2),440);
+});
+
+test("power events retain tab state, are consumed once and never turn clicks into successes", async () => {
+  const c = contentRuntime({resume:null});
+  const r = backgroundRuntime({status:"OPEN", messageHandler: (id, message) => {
+    let result;
+    c.api.runtime.onMessage.emit(message,{},v=>result=v);
+    return result;
+  }});
+  await flush();
+  function emit(kind,channelId="streamer",code=null) {
+    c.listeners.get("message")({ source:c.window, data:{source:"chzzk-ex",type:"power-event",kind,channelId,code} });
+  }
+  c.document.hidden = true;
+  for (const kind of ["five","hour","button","click","request"]) emit(kind);
+  emit("success","elsewhere");
+  emit("failure","streamer",403);
+  c.document.hidden = false;
+  emit("click");
+  await r.tick();
+  await r.tick();
+  const row = r.api.storage.session.data.powerReports[0];
+  assert.deepEqual(row.counts.click,{total:2,hidden:1,away:1});
+  assert.equal(row.counts.success,undefined);
+  assert.equal(row.counts.failure.hidden,1);
+  assert.equal(row.lastProblem.code,403);
+  assert.equal(row.counts.five.total,1);
+});
+
+test("one balance per broadcast, no duplicated tab time, delayed baseline and failed query", async () => {
+  const r = backgroundRuntime({ tabs: [1,2].map(id => ({ id, url: liveUrl(), status: "complete" })),
+    local: { autoResumeLive: false }, messageHandler: id => ({ channelId: "streamer", played: id * 30 }) });
+  await flush();
+  let amount = null;
+  let calls = 0;
+  r.setFetch(async url => ({ ok: true, json: async () => {
+    if (url.endsWith("/log-power")) {
+      calls++;
+      return { code: 200, content: { amount } };
+    }
+    return { code: 200, content: { status: "OPEN", liveId: 101, openDate: "2026-11-01 09:00:00" } };
+  } }));
+  const row = () => r.api.storage.session.data.powerReports[0];
+  await r.tick();
+  assert.equal(row().unavailable,true);
+  assert.equal(row().start,Date.UTC(2026,10,1));
+  amount = 0;
+  await r.tick();
+  assert.equal(row().baselinePlayed,120);
+  amount = 10;
+  await r.tick();
+  assert.equal(row().amount - row().initial,10);
+  assert.equal(row().fiveByUnit[10],1);
+  assert.equal(row().played,180);
+  amount = null;
+  await r.tick();
+  assert.equal(row().unavailable,true);
+  assert.equal(row().amount,10);
+  assert.equal(calls,4);
+});
+
+test("only confirmed active broadcasts can recover, limited to two tries per 15 minutes", async () => {
+  const r = backgroundRuntime({ local: { autoResumeLive:false, comparePower:false },
+    messageHandler: () => ({channelId:"streamer",stalled:true}) });
+  const count = () => r.calls.messages.filter(([,m])=>m.type==="recover-stall").length;
+  await flush();
+  assert.equal(count(),0);
+  r.setStatus("OPEN");
+  await r.tick();
+  await r.tick();
+  assert.equal(count(),1);
+  r.api.storage.session.data["stall:1"].times[0] -= 121000;
+  await r.tick();
+  assert.equal(count(),2);
+  r.api.storage.session.data["stall:1"].times[1] -= 121000;
+  await r.tick();
+  assert.equal(count(),2);
+  r.api.storage.local.data.recoverStalledLive = false;
+  r.setStatus("OPEN",202);
+  await r.tick();
+  assert.equal(count(),2);
+});
+
+test("stalled playback is rechecked before reload; pause, seek, replay and progress block it", async () => {
+  let now = 0, past = false, reloads = 0;
+  const r = contentRuntime({ resume:null, clock:{now:()=>now}, query: s => past && s.includes("overlay") ? {} : null });
+  await flush();
+  r.location.reload = () => reloads++;
+  const sample = (type="live-page-state") => {
+    let result;
+    r.api.runtime.onMessage.emit({ type, channelId:"streamer" }, {}, v => result=v);
+    return result;
+  };
+  r.video.paused = false;
+  sample();
+  now = 5000;
+  r.video.currentTime = 5;
+  assert.equal(sample().played,5);
+  now = 49999;
+  assert.equal(sample().stalled,false);
+  now++;
+  assert.equal(sample().stalled,true);
+  past = true;
+  sample("recover-stall");
+  assert.equal(reloads,0);
+  past = false;
+  sample("recover-stall");
+  assert.equal(reloads,1);
+  r.video.currentTime++;
+  sample("recover-stall");
+  assert.equal(reloads,1);
+  for (const flag of ["paused","seeking","ended"]) {
+    now += 60000;
+    r.video[flag] = true;
+    assert.equal(sample().stalled,false);
+    r.video[flag] = false;
+  }
 });

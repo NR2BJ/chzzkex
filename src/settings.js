@@ -57,6 +57,8 @@
     restoreBlindedMessages: true,
     autoClaimPower: true,
     autoResumeLive: true,
+    recoverStalledLive: true,
+    comparePower: true,
     debug: false
   });
 
