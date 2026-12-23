@@ -20,7 +20,8 @@ if (typeof module === "object") {
 
   function renderSteps(row, factor) {
     const labels = { five: "5분 적립 알림", hour: "1시간 수령 안내", button: "수령 버튼 출현",
-      click: "자동 클릭", request: "수령 요청", success: "서버 수령 성공", failure: "요청 실패", unknown: "응답 판독 불가" };
+      click: "자동 클릭", pendingHour: "목록에서 발견", recoveredHour: "목록으로 수령 성공",
+      request: "전체 수령 요청", success: "서버 수령 성공", failure: "요청 실패", unknown: "응답 판독 불가" };
     const counts = row.counts || {};
     el("powerSteps").replaceChildren(...Object.entries(labels).map(([key, label]) => {
       const tr = document.createElement("tr");

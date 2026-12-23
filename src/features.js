@@ -3463,7 +3463,8 @@
   const powerClaim = {
     visibleChannel: "",
     report(kind) {
-      if (!settings.comparePower || !isLiveRoute()) return;
+      // 비교가 꺼져 있어도 목록 수령과 겹치지 않도록 클릭 시점은 전달한다.
+      if (!isLiveRoute() || (!settings.comparePower && kind !== "click")) return;
       window.postMessage({ source: MESSAGE_SOURCE, type: "power-event",
         channelId: channelIdFromLocation(), kind }, "*");
     },

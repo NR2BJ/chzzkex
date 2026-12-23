@@ -99,7 +99,8 @@
     if (consume && progress) progress.played = 0;
     const events = consume && powerChannel === channelId() ? powerEvents : [];
     if (consume) powerEvents = [];
-    return { channelId: channelId(), ended, ...sample, events };
+    return { channelId: channelId(), ended, ...sample, events,
+      hidden: document.hidden, away: !document.hidden && !document.hasFocus() };
   }
 
   function stop() {

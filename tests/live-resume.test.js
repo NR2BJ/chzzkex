@@ -55,7 +55,7 @@ function backgroundRuntime({ session = {}, local = {}, tabs, status = "CLOSE", e
     chrome: api, URL, AbortController, setTimeout: shortTimeout ? (fn, ms) => setTimeout(fn, ms === 2000 ? 5 : ms) : setTimeout, clearTimeout, console,
     fetch: async (url, options) => {
       calls.fetch.push([url, options]);
-      if (fetchOverride) return fetchOverride(url);
+      if (fetchOverride) return fetchOverride(url, options);
       return { ok: true, async json() { return structuredClone(response); } };
     }
   });
@@ -179,7 +179,7 @@ test("closing one channel does not stop checking another playing channel", async
   assert.ok(r.calls.messages.some(([id, message]) => id === 2 && message.type === "automation-tick"));
 });
 
-test("disabling comparison keeps automatic claims without collecting balances", async () => {
+test("disabling comparison keeps automatic claims without saving balances", async () => {
   const r = backgroundRuntime({ status: "OPEN", local: {
     liveDiagnostics: { entries: [{ type: "sample" }] }, autoClaimPower: true, comparePower: false
   }, messageHandler: () => ({ channelId: "streamer", played: 60 }) });
@@ -187,8 +187,123 @@ test("disabling comparison keeps automatic claims without collecting balances", 
   await r.tick();
   assert.equal(r.api.storage.local.data.liveDiagnostics, undefined);
   assert.equal(r.api.storage.local.data.autoClaimPower, true);
-  assert.ok(!r.calls.fetch.some(([url]) => url.includes("/log-power")));
+  assert.ok(r.calls.fetch.some(([url]) => url.endsWith("/log-power")));
+  assert.equal(r.api.storage.session.data.powerReports, undefined);
   assert.ok(r.calls.messages.some(([, message]) => message.type === "automation-tick"));
+});
+
+async function hourlyRuntime(local = {}) {
+  const r = backgroundRuntime({
+    local: { autoResumeLive: false, ...local },
+    tabs: [1, 2].map(id => ({ id, url: liveUrl(), status: "complete" })),
+    messageHandler: (_, message) => message.type === "live-page-state"
+      ? { channelId: "streamer", played: 60, hidden: true, events: r.events || [] } : undefined
+  });
+  await flush();
+  r.data = r.api.storage.session.data;
+  r.power = { channelId: "streamer", amount: 1000,
+    claims: [{ claimId: "hour-1", claimType: "WATCH_1_HOUR", amount: 120 }] };
+  r.puts = [];
+  r.setFetch(async (url, options) => {
+    if (options.method === "PUT") {
+      r.puts.push(url);
+      if (r.error) return { ok: false, status: r.error };
+      return { ok: true, json: async () => ({ code: 200, content: { amount: 120 } }) };
+    }
+    if (url.endsWith("/log-power")) {
+      r.onRead?.();
+      return { ok: true, json: async () => ({ code: 200, content: structuredClone(r.power) }) };
+    }
+    return { ok: true, json: async () => ({ code: 200, content: { status: "OPEN", liveId: 101 } }) };
+  });
+  r.advance = async () => {
+    if (r.data.pendingHours?.length) r.data.pendingHours[0].nextAt = 0;
+    await r.tick();
+  };
+  return r;
+}
+
+test("two hidden tabs immediately claim a listed hourly reward once without a button", async () => {
+  const r = await hourlyRuntime();
+  await r.tick();
+  assert.equal(r.puts.length, 1);
+  await r.tick();
+  await r.advance();
+  assert.deepEqual(r.puts, ["https://api.chzzk.naver.com/service/v1/channels/streamer/log-power/claims/hour-1"]);
+  const { counts } = r.data.powerReports[0];
+  for (const key of ["pendingHour", "request", "success", "recoveredHour"]) {
+    assert.deepEqual(counts[key], { total: 1, hidden: 1, away: 0 });
+  }
+  assert.equal(counts.click, undefined);
+});
+
+test("unrelated rewards and mismatched channels are skipped on first sight", async () => {
+  const r = await hourlyRuntime();
+  const [hour] = r.power.claims;
+  r.power.claims = ["FOLLOW", "WATCH_5_MIN"].map(claimType => ({ ...hour, claimType }));
+  await r.advance();
+  assert.equal(r.data.pendingHours?.length || 0, 0);
+  r.power.channelId = "other";
+  r.power.claims = [hour];
+  await r.tick();
+  await r.advance();
+  assert.equal(r.puts.length, 0);
+});
+
+test("a concurrent page request defers recovery until the list reflects the claim", async () => {
+  const r = await hourlyRuntime();
+  r.events = [{ kind: "request", at: Date.now() }];
+  await r.tick();
+  r.events = [];
+  await r.tick();
+  r.power.claims = [];
+  await r.advance();
+  assert.equal(r.puts.length, 0);
+});
+
+test("a previous click does not delay a new reward, and a fresh click defers only briefly", async () => {
+  const r = await hourlyRuntime({ comparePower: false });
+  r.events = [{ kind: "click", at: Date.now() - 10000 }];
+  await r.tick();
+  assert.equal(r.puts.length, 1);
+  r.power.claims[0].claimId = "hour-2";
+  r.events = [{ kind: "click", at: Date.now() }];
+  await r.tick();
+  assert.equal(r.puts.length, 1);
+  r.events = [];
+  await r.advance();
+  assert.equal(r.puts.length, 2);
+});
+
+test("automatic claims work without reports, but stop on navigation or settings changes", async () => {
+  for (const action of ["normal", "leave", "disable"]) {
+    const r = await hourlyRuntime({ comparePower: false });
+    r.onRead = () => {
+      if (action === "leave") r.tabMap.get(1).pendingUrl = liveUrl("other");
+      if (action === "disable") r.api.storage.local.data.autoClaimPower = false;
+    };
+    await r.advance();
+    assert.equal(r.puts.length, action === "normal" ? 1 : 0);
+    assert.equal(r.data.powerReports, undefined);
+  }
+  const off = await hourlyRuntime({ autoClaimPower: false, comparePower: false });
+  await off.tick();
+  assert.ok(!off.calls.fetch.some(([url]) => url.includes("/log-power")));
+});
+
+test("hourly recovery retries a server outage once after a delay, never an access denial", async () => {
+  for (const status of [403, 503]) {
+    const r = await hourlyRuntime();
+    r.error = status;
+    await r.tick();
+    await r.tick();
+    assert.equal(r.puts.length, 1);
+    await r.advance();
+    await r.advance();
+    assert.equal(r.puts.length, status === 403 ? 1 : 2);
+    assert.equal(r.data.powerReports[0].lastProblem.code, status);
+    assert.equal(r.data.powerReports[0].counts.recoveredHour, undefined);
+  }
 });
 
 test("old diagnostic cleanup failure cannot prevent playback recovery", async () => {

@@ -774,6 +774,11 @@ test("counts one appearance across repeated scans and distinguishes automatic cl
   buttons = [button];
   r.runIntervals(2000);
   assert.deepEqual(events,["button","click","button"]);
+  r.dispatchSettings({ autoClaimPower:true, comparePower:false });
+  buttons = [{ ...button, dataset:{} }];
+  r.runIntervals(2000);
+  assert.equal(clicks,2);
+  assert.deepEqual(events,["button","click","button","click"]);
 });
 
 function mountTimeline(runtime) {
