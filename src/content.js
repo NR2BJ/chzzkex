@@ -23,6 +23,9 @@
   async function postSettings(defaults) {
     if (defaults && typeof defaults === "object") {
       settingsDefaults = { ...defaults };
+      // 페이지에서 전달한 설정 목록으로 로컬 시청 기록을 읽을 수 없도록 분리한다.
+      delete settingsDefaults.powerReports;
+      delete settingsDefaults.powerTiers;
     }
     if (!settingsDefaults) {
       return;

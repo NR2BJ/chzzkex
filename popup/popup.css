@@ -320,6 +320,64 @@ input[role="switch"]:focus-visible {
   color: #913047;
 }
 
+#powerClear {
+  margin-top: 10px;
+  padding: 4px 0;
+  border: none;
+  background: none;
+  color: #913047;
+  font: inherit;
+  cursor: pointer;
+}
+
+#powerClear:hover {
+  text-decoration: underline;
+}
+
+#powerReport #powerLastHour {
+  color: #075c3a;
+  font-weight: 650;
+}
+
+.power-flow {
+  margin-top: 10px;
+  padding: 8px 0;
+  border-block: 1px solid #cfd8d4;
+}
+
+.power-flow summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+#powerHistory {
+  max-height: 240px;
+  overflow: auto;
+  font-size: 13px;
+}
+
+#powerHistory div {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  gap: 6px;
+  padding: 5px 0;
+  overflow-wrap: anywhere;
+}
+
+#powerHistory .balance {
+  border-top: 1px solid #dde4e1;
+  color: #52605b;
+}
+
+#powerHistory .stake {
+  color: #913047;
+}
+
+#powerHistory :is(.won, .refund, .hourly) {
+  color: #075c3a;
+  font-weight: 650;
+}
+
 #powerReport p {
   margin-top: 5px;
   font-size: 13px;

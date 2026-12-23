@@ -490,19 +490,20 @@
   // 개인 알림 원문과 수령 ID는 페이지 밖으로 보내지 않는다.
   let hourlyClaim = null;
   let clickedPower = null;
-  function powerEvent(channelId, kind, code = null) {
+  function powerEvent(channelId, kind, code = null, details = {}) {
     if (!settings.comparePower || location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
-    window.postMessage({ source: MESSAGE_SOURCE, type: "power-event", channelId, kind, code }, "*");
+    window.postMessage({ source: MESSAGE_SOURCE, type: "power-event", channelId, kind, code, ...details }, "*");
   }
 
   function observePowerSave(message) {
     const { channelId, data } = message;
     if (message.subType !== "SAVE" || !channelId || location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
-    if (data?.claimType === "WATCH_5_MIN") powerEvent(channelId, "five");
+    const amount = Number.isSafeInteger(data?.amount) && data.amount > 0 ? data.amount : null;
+    if (data?.claimType === "WATCH_5_MIN") powerEvent(channelId, "five", null, { amount });
     if (data?.claimType !== "WATCH_1_HOUR" || !data.claimId) return;
     const id = String(data.claimId);
     if (hourlyClaim?.id === id && hourlyClaim.channelId === channelId) return;
-    hourlyClaim = { channelId, id };
+    hourlyClaim = { channelId, id, amount };
     powerEvent(channelId, "hour");
   }
 
@@ -512,12 +513,21 @@
   }, true);
 
   function powerRequest(url, method) {
-    if (!settings.comparePower || !url.includes("/log-power/claims/") || String(method).toUpperCase() !== "PUT") return;
+    if (!settings.comparePower || !url.includes("/log-power/") || String(method).toUpperCase() !== "PUT") return;
+    const bet = /^https:\/\/api\.chzzk\.naver\.com\/service\/v[\d.]+\/channels\/([\w-]+)\/log-power\/predictions\/([\w-]{1,128})\/participation\/?(?:\?|$)/.exec(url);
+    if (bet) {
+      return (status, body) => {
+        if (status >= 200 && status < 300 && (body?.code == null || body.code === 200)) {
+          powerEvent(bet[1], "prediction", null, { predictionId: bet[2] });
+        }
+      };
+    }
     const match = /^https:\/\/api\.chzzk\.naver\.com\/service\/v[\d.]+\/channels\/([\w-]+)\/log-power\/claims\/([^/?#]+)/.exec(url);
     if (!match) return;
     const [, channelId, id] = match;
     if (location.pathname?.replace(/\/$/, "") !== "/live/" + channelId) return;
     const linked = hourlyClaim?.channelId === channelId && hourlyClaim.id === id;
+    const reward = linked ? hourlyClaim.amount : null;
     if (!linked && !(clickedPower?.channelId === channelId && Date.now() - clickedPower.at < 2000)) return;
     clickedPower = null;
     powerEvent(channelId, "request");
@@ -525,8 +535,9 @@
       const httpOK = status >= 200 && status < 300;
       const success = httpOK && body?.code === 200 && Number.isSafeInteger(body.content?.amount);
       const failed = !httpOK || (Number.isInteger(body?.code) && body.code !== 200);
+      // 수령 응답의 amount는 새 잔액이다. 보상액은 수령 안내에서만 읽는다.
       powerEvent(channelId, success ? "success" : failed ? "failure" : "unknown",
-        httpOK ? body?.code : status);
+        httpOK ? body?.code : status, success ? { amount: reward } : {});
     };
   }
 
@@ -608,7 +619,7 @@
         return jsonResponse(core.syntheticPayload(requestKind));
       }
 
-      const observe = url.includes("/log-power/claims/") && powerRequest(url, arguments[1]?.method ?? input?.method);
+      const observe = url.includes("/log-power/") && powerRequest(url, arguments[1]?.method ?? input?.method);
       if (observe) {
         try {
           const response = await nativeFetch.apply(this, arguments);

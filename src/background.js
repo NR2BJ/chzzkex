@@ -199,12 +199,12 @@
     return Number.isFinite(time) ? time : null;
   }
 
-  async function powerRequest(channel, claimId = null) {
+  async function powerRequest(channel, claimId = null, readPath = "") {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const url = `https://api.chzzk.naver.com/service/v1/channels/${channel}/log-power`;
-      const response = await fetch(claimId ? url + "/claims/" + encodeURIComponent(claimId) : url, {
+      const response = await fetch(claimId ? url + "/claims/" + encodeURIComponent(claimId) : url + readPath, {
         method: claimId ? "PUT" : "GET", credentials: "include", cache: "no-store",
         redirect: "error", signal: controller.signal
       });
@@ -212,8 +212,8 @@
       const body = await response.json().catch(() => null);
       const { code, content } = body || {};
       if (Number.isInteger(code) && code !== 200) return { kind: "failure", code };
-      if (code !== 200 || (content?.channelId && content.channelId !== channel) ||
-          !Number.isSafeInteger(content?.amount) || content.amount < 0) return { kind: "unknown" };
+      if (code !== 200 || !content || (content.channelId && content.channelId !== channel)) return { kind: "unknown" };
+      if (!readPath && (!Number.isSafeInteger(content.amount) || content.amount < 0)) return { kind: "unknown" };
       return { kind: "success", content };
     } catch {
       return { kind: "failure", code: 0 };
@@ -232,7 +232,8 @@
 
     const now = Date.now();
     const record = (kind, code) => sample.events.push({
-      kind, code, at: Date.now(), hidden: sample.hidden, away: sample.away
+      kind, code, at: Date.now(), hidden: sample.hidden, away: sample.away,
+      amount: kind === "success" ? claim.amount : null
     });
     if (previous?.id !== id || previous.liveId !== liveId) {
       record("pendingHour");
@@ -258,9 +259,25 @@
     return { ...previous, attempts: previous.attempts + 1, nextAt: now + RETRY_DELAY, done: !retryable };
   }
 
+  function logFlow(row, kind, at, amount = null, balance = null) {
+    row.flow ??= [];
+    row.flow.push({ kind, at, amount, balance });
+    if (row.flow.length > 512) row.flow.shift();
+  }
+
   function addPowerEvents(row, events) {
     row.counts ??= {};
-    for (const {kind, hidden, away, code, at} of events) {
+    for (const {kind, hidden, away, code, at, amount} of events) {
+      if (kind === "prediction") continue;
+      if (kind === "success") {
+        row.lastHourAt = Math.max(at, row.lastHourAt || 0);
+        logFlow(row, "hourly", at, amount);
+      }
+      if (["hour", "pendingHour", "failure", "unknown"].includes(kind)) logFlow(row, kind, at);
+      if (kind === "five" && (!row.lastFiveAt || at - row.lastFiveAt > 30000)) {
+        row.lastFiveAt = at;
+        logFlow(row, "five", at, amount);
+      }
       const count = row.counts[kind] ??= { total: 0, hidden: 0, away: 0 };
       count.total++;
       if (hidden) count.hidden++;
@@ -269,14 +286,102 @@
     }
   }
 
+  // 참여 요청이 확인된 예측만 조회한다. 다른 방송이나 과거 결과는 합산하지 않는다.
+  async function syncPredictions(row, events, now) {
+    const bets = row.predictions ??= [];
+    for (const { kind, predictionId: id, at } of events) {
+      if (kind !== "prediction" || typeof id !== "string" || !/^[\w-]{1,128}$/.test(id)) continue;
+      const bet = bets.find(b => b.id === id);
+      if (bet) {
+        if (!bet.done && at > bet.at) bet.at = at;
+      } else {
+        if (bets.length >= 64) {
+          const oldest = bets.findIndex(b => b.done);
+          if (oldest < 0) continue;
+          bets.splice(oldest, 1);
+        }
+        bets.push({ id, at, stake: 0, nextAt: 0, counted: row.baselineAt != null && at >= row.baselineAt });
+      }
+    }
+    const due = bets.filter(b => !b.done && b.nextAt <= now).sort((a,b) => a.nextAt - b.nextAt).slice(0, 3);
+    if (!due.length) return;
+    const totals = row.predictionTotals ??= { stake: 0, won: 0, refund: 0 };
+    let results;
+    for (const bet of due) {
+      if (now - bet.at > 12 * 3600000 || bet.errors >= 6) {
+        logFlow(row, "unsettled", now);
+        bet.done = true;
+        continue;
+      }
+      bet.nextAt = now + 55000;
+      const { content, code } = await powerRequest(row.channel, null, "/predictions/" + bet.id + "?fields=participation");
+      if (code === 401 || code === 403 || (content?.predictionId != null && String(content.predictionId) !== bet.id)) {
+        logFlow(row, "unsettled", now);
+        bet.done = true;
+        continue;
+      }
+      const p = content?.participation;
+      if (Number.isSafeInteger(p?.bettingPowers) && p.bettingPowers > bet.stake) {
+        const more = p.bettingPowers - bet.stake;
+        if (bet.counted) {
+          totals.stake += more;
+          logFlow(row, "stake", bet.at, -more);
+        }
+        bet.stake = p.bettingPowers;
+      }
+      const won = p?.status === "WON" ? p.winningPowers : ["LOST", "LOSE"].includes(p?.status) ? 0 : null;
+      if (content?.status === "COMPLETED" && bet.stake && Number.isSafeInteger(won) && won >= 0) {
+        totals.won += won;
+        logFlow(row, won ? "won" : "lost", now, won);
+        bet.done = true;
+      } else if (code === 404 || ["CANCELLED", "CANCELED"].includes(content?.status)) {
+        results ??= (await powerRequest(row.channel, null, "/predictions/result")).content?.data || [];
+        const cancelled = Array.isArray(results) && results.find(r => String(r?.predictionId) === bet.id &&
+          r.status !== "COMPLETED" && Number.isSafeInteger(r.refundedPowers) && r.refundedPowers > 0);
+        if (cancelled) {
+          // 처음 조회할 때 이미 취소되었으면 원금을 추정하지 않는다.
+          if (bet.stake) {
+            totals.refund += cancelled.refundedPowers;
+            logFlow(row, "refund", now, cancelled.refundedPowers);
+          } else logFlow(row, "cancel", now, cancelled.refundedPowers);
+          bet.done = true;
+        }
+      }
+      if (!bet.done && (!bet.stake || !["ACTIVE", "EXPIRED"].includes(content?.status))) {
+        bet.errors = (bet.errors || 0) + 1;
+        bet.nextAt = now + Math.min(15, 2 ** (bet.errors - 1)) * 60000;
+      } else {
+        bet.errors = 0;
+      }
+    }
+  }
+
+  async function migratePowerHistory() {
+    const keys = { powerReports: null, powerTiers: null };
+    const old = await api.storage.session.get(keys);
+    if (!old.powerReports && !old.powerTiers) return;
+    const saved = await api.storage.local.get(keys);
+    const update = {};
+    for (const key of Object.keys(keys)) {
+      if (old[key] && saved[key] == null) update[key] = old[key];
+    }
+    if (Object.keys(update).length) await api.storage.local.set(update);
+    await api.storage.session.remove(Object.keys(keys));
+  }
+
   async function syncPower(statuses, samples, settings) {
-    const { powerReports = [], pendingHours = [] } = await api.storage.session.get({ powerReports: [], pendingHours: [] });
+    const { pendingHours, powerContinuity } = await api.storage.session.get({ pendingHours: [], powerContinuity: [] });
+    const { powerReports } = settings.comparePower && statuses.size
+      ? await api.storage.local.get({ powerReports: [] }) : { powerReports: [] };
+    const continuing = new Set(powerContinuity);
+    const active = [];
     const pending = [];
     const now = Date.now();
     let changed = false;
     await Promise.all([...statuses].map(async ([channel, status]) => {
       const previous = pendingHours.find(item => item.channel === channel);
       if (!status) {
+        if (settings.comparePower) active.push(...powerContinuity.filter(key => key.startsWith(channel + ":")));
         if (previous && settings.autoClaimPower) pending.push(previous);
         return;
       }
@@ -286,6 +391,8 @@
       if (closed && (!row || row.closed || now - row.at > 180000)) return;
       if (!closed && !samples.has(channel)) return;
       const sample = samples.get(channel);
+      const key = channel + ":" + (status.liveId || row?.liveId);
+      if (closed && !continuing.has(key)) return;
       const { content } = await powerRequest(channel);
       if (settings.autoClaimPower && !closed) {
         const next = content ? await recoverHourly(channel, status.liveId, sample, content, previous) : previous;
@@ -296,7 +403,8 @@
         row = { channel, liveId: status.liveId, name: status.name, from: now, played: 0 };
         powerReports.push(row);
       }
-      addPowerEvents(row, sample?.events || []);
+      const events = (sample?.events || []).sort((a, b) => a.at - b.at);
+      addPowerEvents(row, events);
       const start = broadcastTime(status.openDate);
       row.start = start ?? row.start;
       row.at = closed ? broadcastTime(status.closeDate) ?? now : now;
@@ -304,10 +412,23 @@
       row.played += sample?.played || 0;
       const amount = content?.amount ?? null;
       row.unavailable = amount === null;
+      if (!closed && (amount !== null || continuing.has(key))) active.push(key);
+      await syncPredictions(row, events, now);
       if (amount !== null) {
-        // 5분 보상 단독 또는 같은 분에 1시간 수령까지 합산된 잔액 변화만 추정한다.
-        const delta = amount - row.amount;
-        if (now - row.balanceAt < 180000 && [10, 12, 20, 110, 132, 220].includes(delta)) {
+        const { stake = 0, won = 0, refund = 0 } = row.predictionTotals || {};
+        const net = won + refund - stake;
+        const raw = amount - row.amount;
+        const delta = raw - (net - (row.predictionNet || 0));
+        row.predictionNet = net;
+        // 재시작 사이의 잔액 차이는 남기되 이미 분리한 승부예측 정산을 두 번 빼지 않는다.
+        const resumed = row.amount != null && !continuing.has(key);
+        if (resumed) {
+          row.unmeasured = (row.unmeasured || 0) + delta;
+          logFlow(row, "resume", now, raw, amount);
+        } else if (row.amount != null && raw) {
+          logFlow(row, "balance", now, raw, amount);
+        }
+        if (!resumed && now - row.balanceAt < 180000 && [10, 12, 20, 110, 132, 220].includes(delta)) {
           const unit = delta >= 100 ? delta / 11 : delta;
           row.fiveByUnit ??= {};
           row.fiveByUnit[unit] = (row.fiveByUnit[unit] || 0) + 1;
@@ -321,8 +442,9 @@
       changed = true;
     }));
     if (pending.length || pendingHours.length) await api.storage.session.set({ pendingHours: pending });
-    if (changed && (await api.storage.local.get({ comparePower: true })).comparePower) {
-      await api.storage.session.set({ powerReports: powerReports.sort((a,b) => b.at - a.at).slice(0, 20) });
+    if (settings.comparePower && (await api.storage.local.get({ comparePower: true })).comparePower) {
+      if (changed) await api.storage.local.set({ powerReports: powerReports.sort((a,b) => b.at - a.at).slice(0, 20) });
+      if (active.length || powerContinuity.length) await api.storage.session.set({ powerContinuity: active });
     }
   }
 
@@ -355,7 +477,7 @@
         const reply = !tab.discarded && status && (status.status === "OPEN" || settings.comparePower)
           ? await sendToTab(tab.id, { type: "live-page-state" }) : null;
         const page = reply?.channelId === channelId ? reply : null;
-        if (checkPower && Number.isFinite(page?.played)) {
+        if (checkPower && !tab.incognito && Number.isFinite(page?.played)) {
           // 같은 채널을 두 탭에서 틀어도 시간을 두 번 더하지 않는다.
           const sample = samples.get(channelId) || { played: 0, events: [] };
           sample.played = Math.max(sample.played, page.played);
@@ -403,6 +525,13 @@
   }
 
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === "clear-power-history" && sender.url === api.runtime.getURL("popup/popup.html")) {
+      enqueue(async () => {
+        await api.storage.session.remove(["powerContinuity", "powerReports", "powerTiers"]);
+        await api.storage.local.remove(["powerReports", "powerTiers"]);
+      }).then(() => sendResponse(true), () => sendResponse(false));
+      return true;
+    }
     if (message?.type === "check-live" && sender.frameId === 0 &&
       sender.tab && channelFromUrl(sender.url)) {
       if (Date.now() - lastFocusCheck >= 30000) {
@@ -432,7 +561,7 @@
   });
   api.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
-    if (changes.comparePower?.newValue === false) enqueue(() => api.storage.session.remove(["powerReports", "powerTiers"]));
+    if (changes.comparePower?.newValue === false) enqueue(() => api.storage.session.remove("powerContinuity"));
     if (changes.autoClaimPower?.newValue === false) enqueue(() => api.storage.session.remove("pendingHours"));
     if (changes.autoResumeLive || changes.comparePower || changes.recoverStalledLive || changes.autoClaimPower) requestCheck();
   });
@@ -445,5 +574,6 @@
   }
   api.runtime.onStartup.addListener(() => { start().catch(console.warn); });
   api.runtime.onInstalled.addListener(() => { start().catch(console.warn); });
+  enqueue(migratePowerHistory).catch(console.warn);
   start().catch(console.warn);
 })();

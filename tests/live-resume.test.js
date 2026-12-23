@@ -22,7 +22,7 @@ function storage(data = {}) {
       return { ...keys, ...Object.fromEntries(Object.keys(keys).filter((key) => key in data).map((key) => [key, data[key]])) };
     },
     async set(values) { Object.assign(data, structuredClone(values)); },
-    async remove(key) { delete data[key]; }
+    async remove(keys) { for (const key of [keys].flat()) delete data[key]; }
   };
 }
 
@@ -33,7 +33,8 @@ function backgroundRuntime({ session = {}, local = {}, tabs, status = "CLOSE", e
   let fetchOverride;
   const api = {
     storage: { local: storage(local), session: storage(session), onChanged: event() },
-    runtime: { id: "extension-id", onMessage: event(), onStartup: event(), onInstalled: event() },
+    runtime: { id: "extension-id", getURL: path => "moz-extension://test/" + path,
+      onMessage: event(), onStartup: event(), onInstalled: event() },
     alarms: { onAlarm: event(), async get() { return null; }, async create(name, opts) { calls.alarm = { name, ...opts }; } },
     tabs: {
       onUpdated: event(), onRemoved: event(),
@@ -188,7 +189,7 @@ test("disabling comparison keeps automatic claims without saving balances", asyn
   assert.equal(r.api.storage.local.data.liveDiagnostics, undefined);
   assert.equal(r.api.storage.local.data.autoClaimPower, true);
   assert.ok(r.calls.fetch.some(([url]) => url.endsWith("/log-power")));
-  assert.equal(r.api.storage.session.data.powerReports, undefined);
+  assert.equal(r.api.storage.local.data.powerReports, undefined);
   assert.ok(r.calls.messages.some(([, message]) => message.type === "automation-tick"));
 });
 
@@ -230,11 +231,15 @@ test("two hidden tabs immediately claim a listed hourly reward once without a bu
   await r.tick();
   await r.advance();
   assert.deepEqual(r.puts, ["https://api.chzzk.naver.com/service/v1/channels/streamer/log-power/claims/hour-1"]);
-  const { counts } = r.data.powerReports[0];
+  const { counts } = r.api.storage.local.data.powerReports[0];
   for (const key of ["pendingHour", "request", "success", "recoveredHour"]) {
     assert.deepEqual(counts[key], { total: 1, hidden: 1, away: 0 });
   }
   assert.equal(counts.click, undefined);
+  const row = r.api.storage.local.data.powerReports[0];
+  assert.equal(row.flow.filter(e => e.kind === "hourly").length, 1);
+  assert.equal(row.flow.find(e => e.kind === "hourly").amount, 120);
+  assert.ok(row.lastHourAt > 0);
 });
 
 test("unrelated rewards and mismatched channels are skipped on first sight", async () => {
@@ -284,7 +289,7 @@ test("automatic claims work without reports, but stop on navigation or settings 
     };
     await r.advance();
     assert.equal(r.puts.length, action === "normal" ? 1 : 0);
-    assert.equal(r.data.powerReports, undefined);
+    assert.equal(r.api.storage.local.data.powerReports, undefined);
   }
   const off = await hourlyRuntime({ autoClaimPower: false, comparePower: false });
   await off.tick();
@@ -301,8 +306,8 @@ test("hourly recovery retries a server outage once after a delay, never an acces
     await r.advance();
     await r.advance();
     assert.equal(r.puts.length, status === 403 ? 1 : 2);
-    assert.equal(r.data.powerReports[0].lastProblem.code, status);
-    assert.equal(r.data.powerReports[0].counts.recoveredHour, undefined);
+    assert.equal(r.api.storage.local.data.powerReports[0].lastProblem.code, status);
+    assert.equal(r.api.storage.local.data.powerReports[0].counts.recoveredHour, undefined);
   }
 });
 
@@ -585,12 +590,175 @@ test("power events retain tab state, are consumed once and never turn clicks int
   emit("click");
   await r.tick();
   await r.tick();
-  const row = r.api.storage.session.data.powerReports[0];
+  const row = r.api.storage.local.data.powerReports[0];
   assert.deepEqual(row.counts.click,{total:2,hidden:1,away:1});
   assert.equal(row.counts.success,undefined);
   assert.equal(row.counts.failure.hidden,1);
   assert.equal(row.lastProblem.code,403);
   assert.equal(row.counts.five.total,1);
+});
+
+test("browser restart retains the same broadcast, excludes unmeasured balance and separates a new live", async () => {
+  const { powerSummary } = require("../popup/power.js");
+  const first = await hourlyRuntime({ autoClaimPower:false, powerTiers:{streamer:1.2} });
+  await first.tick();
+  first.power.amount += 12;
+  await first.tick();
+  const saved = structuredClone(first.api.storage.local.data);
+  assert.equal(first.api.storage.session.data.powerReports, undefined);
+  assert.equal(saved.powerReports[0].fiveByUnit[12], 1);
+  const r = backgroundRuntime({ local:saved, messageHandler: () => ({channelId:"streamer",played:30}) });
+  let liveId = 101;
+  let amount = 1024;
+  r.setFetch(async url => ({ ok:true, json:async () => ({code:200, content:
+    url.endsWith("/log-power") ? {amount} : {status:"OPEN",liveId} }) }));
+  await flush();
+  const row = () => saved.powerReports.find(report => report.liveId === "101");
+  assert.equal(saved.powerTiers.streamer, 1.2);
+  assert.equal(saved.powerReports.length, 1);
+  assert.equal(row().initial, 1000);
+  assert.equal(row().played - row().baselinePlayed, 90);
+  assert.equal(row().flow.at(-1).kind, "resume");
+  assert.equal(row().fiveByUnit[12], 1);
+  assert.deepEqual(powerSummary(row()), {change:24, net:0, adjusted:12});
+  amount += 12;
+  await r.tick();
+  assert.equal(row().fiveByUnit[12], 2);
+  assert.equal(powerSummary(row()).adjusted, 24);
+  liveId++;
+  await r.tick();
+  assert.equal(saved.powerReports.length, 2);
+  assert.equal(saved.powerReports.find(report => report.liveId === "102").initial, amount);
+});
+
+test("session records migrate once, pausing keeps them and only the popup can clear them", async () => {
+  const session = { powerReports:[{channel:"previous",liveId:"42"}], powerTiers:{previous:2} };
+  const r = backgroundRuntime({ session, tabs:[] });
+  await flush();
+  const local = r.api.storage.local.data;
+  assert.equal(session.powerReports, undefined);
+  assert.equal(session.powerTiers, undefined);
+  local.comparePower = false;
+  r.api.storage.onChanged.emit({comparePower:{newValue:false}}, "local");
+  await flush();
+  const clear = (url, reply) => r.api.runtime.onMessage.emit({type:"clear-power-history"}, {url}, reply);
+  assert.equal(clear(liveUrl(), assert.fail)[0], false);
+  assert.equal(local.powerReports[0].liveId, "42");
+  assert.equal(local.powerTiers.previous, 2);
+  assert.equal(await new Promise(resolve => clear(r.api.runtime.getURL("popup/popup.html"), resolve)), true);
+  assert.equal(local.powerReports, undefined);
+  assert.equal(local.powerTiers, undefined);
+  assert.equal(local.comparePower, false);
+});
+
+test("private playback never creates a persistent report", async () => {
+  const r = backgroundRuntime({ status:"OPEN", tabs:[{id:1, url:liveUrl(), incognito:true, status:"complete"}],
+    messageHandler: () => ({channelId:"streamer",played:60}) });
+  await flush();
+  assert.equal(r.api.storage.local.data.powerReports, undefined);
+  assert.ok(!r.calls.fetch.some(([url]) => url.endsWith("/log-power")));
+});
+
+test("the page settings bridge does not forward persistent viewing data", async () => {
+  const window = {addEventListener(_, fn) {this.ready = fn;}, postMessage(message) {this.last = message;}};
+  const chrome = {storage:{local:storage({powerReports:[1],powerTiers:{demo:2},debug:true}),onChanged:event()}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../src/content.js"),"utf8"),{window,chrome});
+  window.ready({source:window,data:{source:"chzzk-ex",type:"ready",settingsDefaults:{
+    powerReports:[],powerTiers:{},debug:false
+  }}});
+  await flush();
+  assert.deepEqual(structuredClone(window.last.settings), {debug:true});
+});
+
+test("the 518 balance example is 528 after a 10 stake, with no change to actual balance", () => {
+  const { powerSummary, expectedPower } = require("../popup/power.js");
+  const row = { initial:183494, amount:184012, predictionNet:-10 };
+  assert.deepEqual(powerSummary(row), { change:518, net:-10, adjusted:528 });
+  assert.equal(powerSummary(row).adjusted, expectedPower(7200, 1.2));
+});
+
+async function predictionRuntime() {
+  const r = await hourlyRuntime({ autoClaimPower:false });
+  r.power.claims = [];
+  r.detail = { predictionId:123, status:"ACTIVE", participation:{bettingPowers:10} };
+  r.row = () => r.api.storage.local.data.powerReports[0];
+  r.setFetch(async (url, opts) => {
+    const content = url.endsWith("/log-power") ? r.power :
+      url.endsWith("/predictions/123?fields=participation") ? r.detail :
+      url.endsWith("/predictions/result") ? {data:r.results} : { status:"OPEN", liveId:101 };
+    return { ok:true, json:async () => ({code:200,content}) };
+  });
+  await r.tick();
+  r.events = [{kind:"prediction", predictionId:"123", at:Date.now()}];
+  r.power.amount += 2;
+  await r.tick();
+  r.resolve = async () => {
+    r.row().predictions[0].nextAt = 0;
+    await r.tick();
+  };
+  return r;
+}
+
+test("two tabs and repeated results cannot double count stakes or payouts", async () => {
+  const r = await predictionRuntime();
+  assert.equal(r.row().fiveByUnit[12], 1);
+  assert.equal(r.row().predictionNet, -10);
+  assert.equal(r.row().flow.find(f => f.kind === "balance").amount, 2);
+  r.detail.status = "COMPLETED";
+  Object.assign(r.detail.participation, {status:"WON", winningPowers:22});
+  r.power.amount += 22;
+  await r.resolve();
+  await r.resolve();
+  assert.deepEqual(r.row().predictionTotals, {stake:10,won:22,refund:0});
+  assert.equal(r.row().predictionNet, 12);
+  assert.deepEqual(r.row().flow.filter(e => e.kind !== "balance").map(e => e.kind), ["stake","won"]);
+  assert.ok(r.calls.fetch.every(([,options]) => options.method !== "PUT"));
+});
+
+test("cancelled prediction records only the matching refund, a loss never deducts twice", async () => {
+  for (const cancelled of [true, false]) {
+    const r = await predictionRuntime();
+    r.events = [];
+    r.detail.status = cancelled ? "CANCELLED" : "COMPLETED";
+    r.detail.participation.status = cancelled ? "CANCELLED" : "LOST";
+    r.results = [456,123].map(predictionId => ({predictionId, status:"CANCELLED", refundedPowers:predictionId === 123 ? 10 : 1000}));
+    if (cancelled) r.power.amount += 10;
+    await r.resolve();
+    assert.equal(r.row().predictionNet, cancelled ? 0 : -10);
+    assert.equal(r.row().predictionTotals.refund, cancelled ? 10 : 0);
+    assert.equal(r.row().flow.find(e => e.kind === (cancelled ? "refund" : "lost")).amount, cancelled ? 10 : 0);
+  }
+});
+
+test("unavailable or mismatched settlements never credit a different event", async () => {
+  const r = await predictionRuntime();
+  r.events = [];
+  r.detail = null;
+  await r.resolve();
+  assert.equal(r.row().predictions[0].errors, 1);
+  r.detail = { predictionId:456, status:"COMPLETED", participation:{status:"WON",winningPowers:100} };
+  await r.resolve();
+  assert.equal(r.row().predictionNet, -10);
+  assert.equal(r.row().flow.at(-1).kind, "unsettled");
+});
+
+test("no prediction lookups or saved history with comparison disabled", async () => {
+  const r = await hourlyRuntime({comparePower:false});
+  r.events = [{kind:"prediction",predictionId:"123",at:Date.now()}];
+  await r.tick();
+  assert.equal(r.api.storage.local.data.powerReports, undefined);
+  assert.ok(!r.calls.fetch.some(([url]) => url.includes("/predictions/")));
+});
+
+test("an unexplained decrease stays in the raw balance, not prediction totals", async () => {
+  const r = await hourlyRuntime({ autoClaimPower:false });
+  await r.tick();
+  r.events = [{kind:"prediction",predictionId:"../other",at:Date.now()}];
+  r.power.amount -= 10;
+  await r.tick();
+  assert.equal(r.api.storage.local.data.powerReports[0].predictionNet, 0);
+  assert.equal(r.api.storage.local.data.powerReports[0].flow.at(-1).amount, -10);
+  assert.ok(!r.calls.fetch.some(([url]) => url.includes("/predictions/")));
 });
 
 test("one balance per broadcast, no duplicated tab time, delayed baseline and failed query", async () => {
@@ -606,7 +774,7 @@ test("one balance per broadcast, no duplicated tab time, delayed baseline and fa
     }
     return { code: 200, content: { status: "OPEN", liveId: 101, openDate: "2026-11-01 09:00:00" } };
   } }));
-  const row = () => r.api.storage.session.data.powerReports[0];
+  const row = () => r.api.storage.local.data.powerReports[0];
   await r.tick();
   assert.equal(row().unavailable,true);
   assert.equal(row().start,Date.UTC(2026,10,1));

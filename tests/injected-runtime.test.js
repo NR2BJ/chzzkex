@@ -75,6 +75,30 @@ test("observes only matching hourly PUT results without consuming the original b
   }
 });
 
+test("reports only successful prediction participation and never sends the selection", async () => {
+  const { context } = createRuntime({fetchPayload:{ code:200, content:{selectedOptionNo:3} }});
+  context.location.pathname = "/live/channel";
+  const events = [];
+  context.postMessage = message => events.push(message);
+  const url = "https://api.chzzk.naver.com/service/v1/channels/channel/log-power/predictions/123/participation";
+  for (const source of [url.replace("channel/", "other/"), url + "-availability", url]) {
+    const response = await context.fetch(source, { method:"PUT" });
+    assert.equal((await response.json()).content.selectedOptionNo, 3);
+  }
+  await new Promise(setImmediate);
+  for (const code of [403, 200]) {
+    const xhr = new context.XMLHttpRequest();
+    let finish;
+    xhr.addEventListener = (name, fn) => { if (name === "loadend") finish = fn; };
+    xhr.open("PUT", url);
+    xhr.status = 200;
+    xhr._responseText = JSON.stringify({code});
+    finish();
+  }
+  assert.deepEqual(events.map(e => [e.kind, e.predictionId]), [["prediction","123"],["prediction","123"]]);
+  assert.doesNotMatch(JSON.stringify(events), /selectedOptionNo/);
+});
+
 function createRuntime(options = {}) {
   const listeners = new Map();
   const documentListeners = new Map();

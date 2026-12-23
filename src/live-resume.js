@@ -17,7 +17,7 @@
   let progress = null;
   let powerChannel = "";
   let powerEvents = [];
-  const powerKinds = new Set(["five", "hour", "button", "click", "request", "success", "failure", "unknown"]);
+  const powerKinds = new Set(["five", "hour", "button", "click", "request", "success", "failure", "unknown", "prediction"]);
   window.addEventListener("message", (event) => {
     const data = event.data;
     if (event.source !== window || data?.source !== "chzzk-ex" || data.type !== "power-event" ||
@@ -28,6 +28,9 @@
     }
     if (powerEvents.length < 128) powerEvents.push({
       kind: data.kind, hidden: document.hidden, away: !document.hidden && !document.hasFocus(), at: Date.now(),
+      amount: Number.isSafeInteger(data.amount) && data.amount > 0 ? data.amount : null,
+      predictionId: data.kind === "prediction" && typeof data.predictionId === "string" &&
+        /^[\w-]{1,128}$/.test(data.predictionId) ? data.predictionId : null,
       code: Number.isSafeInteger(data.code) ? data.code : null
     });
   });
@@ -198,7 +201,11 @@
   window.addEventListener("focus", checkOnFocus);
   document.addEventListener("visibilitychange", checkOnFocus);
   api.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.comparePower) powerEvents = [];
+    if (area === "local" && changes.comparePower &&
+        changes.comparePower.newValue !== changes.comparePower.oldValue) {
+      powerEvents = [];
+      if (progress) progress.played = 0;
+    }
     if (area === "local" && changes.autoResumeLive?.newValue === false) finish("resume-cancel");
   });
   api.runtime.sendMessage({ type: "resume-state" }).then((state) => {

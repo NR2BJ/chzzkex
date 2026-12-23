@@ -109,7 +109,7 @@
           <input id="autoClaimPower" type="checkbox" role="switch">
         </label>
         <label class="toggle">
-          <span><strong>통나무 적립 비교</strong><small>최근 20개 방송 · 기능을 끄거나 브라우저 종료 시 삭제</small></span>
+          <span><strong>통나무 적립 비교</strong><small>최근 20개 방송 · 이 브라우저에 저장</small></span>
           <input id="comparePower" type="checkbox" role="switch">
         </label>
         <div id="powerReport" hidden>
@@ -127,16 +127,28 @@
               <dt id="powerFullLabel"></dt><dd id="powerFull"></dd>
               <dt id="powerPlayLabel"></dt><dd id="powerPlay"></dd>
               <dt>실제 잔액 증감</dt><dd id="powerChange"></dd>
+              <dt>승부예측 순증감</dt><dd id="powerNet"></dd>
+              <dt id="powerGapLabel" hidden>측정 공백 증감 (예측 제외)</dt><dd id="powerGap" hidden></dd>
+              <dt>측정 중 증감 (예측 제외)</dt><dd id="powerAdjusted"></dd>
               <dt>재생 예상 대비</dt><dd id="powerDiff"></dd>
             </dl>
             <p id="powerPeriod"></p>
+            <p id="powerLastHour"></p>
+            <p id="powerBet"></p>
+            <details class="power-flow">
+              <summary>통나무 내역</summary>
+              <p>최근 512건 · 정산과 잔액은 확인 시각 기준</p>
+              <div id="powerHistory"></div>
+            </details>
             <table class="power-counts">
               <thead><tr><th>적립 과정</th><th>전체</th><th title="방송 탭은 보이지만 다른 곳에 포커스가 있을 때">다른 창</th><th>숨긴 탭</th></tr></thead>
               <tbody id="powerSteps"></tbody>
             </table>
             <p id="powerEstimated"></p>
             <p id="powerProblem"></p>
-            <p>예상은 단일 방송 시청과 매시간 수령 기준이에요. 잔액에는 후원·승부예측 등도 반영돼요.</p>
+            <p>단일 방송 시청과 매시간 수령 기준이에요. 확인된 승부예측만 제외하며, 후원 등은 잔액에 포함돼요.</p>
+            <button id="powerClear" type="button">통나무 기록 삭제</button>
+            <p id="powerClearError" role="alert" hidden>삭제에 실패했어요. 다시 시도해 주세요.</p>
           </div>
         </div>
       </section>
