@@ -8,12 +8,12 @@
   let checking = false;
   let lastFocusCheck = 0;
 
-  async function sendToTab(tabId, message) {
+  async function sendToTab(tabId, message, timeout = 2000) {
     let timer;
     try {
       return await Promise.race([
         api.tabs.sendMessage(tabId, message),
-        new Promise((resolve) => { timer = setTimeout(() => resolve(null), 2000); })
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeout); })
       ]);
     } catch { return null; } finally { clearTimeout(timer); }
   }
@@ -199,13 +199,13 @@
     return Number.isFinite(time) ? time : null;
   }
 
-  async function powerRequest(channel, claimId = null, readPath = "") {
+  async function powerRequest(channel, readPath = "") {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const url = `https://api.chzzk.naver.com/service/v1/channels/${channel}/log-power`;
-      const response = await fetch(claimId ? url + "/claims/" + encodeURIComponent(claimId) : url + readPath, {
-        method: claimId ? "PUT" : "GET", credentials: "include", cache: "no-store",
+      const response = await fetch(url + readPath, {
+        method: "GET", credentials: "include", cache: "no-store",
         redirect: "error", signal: controller.signal
       });
       if (!response.ok) return { kind: "failure", code: response.status };
@@ -223,40 +223,54 @@
   }
 
   async function recoverHourly(channel, liveId, sample, content, previous) {
-    if (!sample?.tabId || content?.channelId !== channel || !Array.isArray(content.claims)) return;
-    const claim = content.claims.find(c => c?.claimType === "WATCH_1_HOUR" &&
-      (!c.channelId || c.channelId === channel) && Number.isSafeInteger(c.amount) && c.amount > 0);
-    if (!claim || !(typeof claim.claimId === "string" || Number.isSafeInteger(claim.claimId))) return;
-    const id = String(claim.claimId);
-    if (!/^[\w-]{1,160}$/.test(id)) return;
-
+    const tracked = previous.filter(item => item.liveId === liveId);
+    if (!sample?.tabId || content?.channelId !== channel || !Array.isArray(content.claims)) return tracked;
     const now = Date.now();
-    const record = (kind, code) => sample.events.push({
-      kind, code, at: Date.now(), hidden: sample.hidden, away: sample.away,
-      amount: kind === "success" ? claim.amount : null
+    const record = (kind, code, amount, source) => sample.events.push({
+      kind, code, amount, source, viaList: true, at: Date.now(), hidden: sample.hidden, away: sample.away
     });
-    if (previous?.id !== id || previous.liveId !== liveId) {
-      record("pendingHour");
-      previous = { channel, liveId, id, attempts: 0, nextAt: 0 };
-    }
-    if (previous.done || previous.attempts >= 2) return previous;
-    // 페이지 수령 직후 목록에 같은 보상이 잠시 남을 수 있다.
-    for (const event of sample.events) {
-      if (["click", "request", "success"].includes(event.kind) && Number.isFinite(event.at)) {
-        previous.nextAt = Math.max(previous.nextAt, event.at + 5000);
+    // 앞의 미수령 건이 거절되거나 처리 중이어도 뒤의 새 보상을 확인한다.
+    const byId = new Map(tracked.map(item => [item.id, item]));
+    const current = new Set();
+    let candidate;
+    for (const claim of content.claims) {
+      if (claim?.claimType !== "WATCH_1_HOUR" || (claim.channelId && claim.channelId !== channel) ||
+          !Number.isSafeInteger(claim.amount) || claim.amount <= 0 ||
+          !(typeof claim.claimId === "string" || Number.isSafeInteger(claim.claimId))) continue;
+      const id = String(claim.claimId);
+      if (!/^[\w-]{1,160}$/.test(id) || current.has(id)) continue;
+      current.add(id);
+      if (!byId.has(id)) {
+        record("pendingHour");
+        byId.set(id, { channel, liveId, id, attempts: 0, nextAt: 0 });
       }
+      const item = byId.get(id);
+      if (item.done || item.attempts >= 2) continue;
+      for (const event of sample.events) {
+        if (["click", "request", "success"].includes(event.kind) && Number.isFinite(event.at)) {
+          item.nextAt = Math.max(item.nextAt, event.at + 5000);
+        }
+      }
+      if (now >= item.nextAt && !candidate) candidate = { item, amount: claim.amount };
     }
-    if (now < previous.nextAt) return previous;
+    const keep = [...byId.values()].filter(item => current.has(item.id) || item.attempts > 0).slice(-64);
+    if (candidate && !keep.includes(candidate.item)) keep[0] = candidate.item;
+    if (!candidate) return keep;
     const tab = await currentTab(sample.tabId, channel);
     if (!tab || tab.status !== "complete" || tab.discarded || tab.incognito ||
         (tab.cookieStoreId && !["0", "firefox-default"].includes(tab.cookieStoreId)) ||
-        !(await api.storage.local.get({ autoClaimPower: true })).autoClaimPower) return previous;
+        !(await api.storage.local.get({ autoClaimPower: true })).autoClaimPower) return keep;
+    const { item, amount } = candidate;
+    const result = await sendToTab(tab.id, { type: "claim-hourly", channelId: channel, claimId: item.id }, 7500);
+    if (result?.skipped) return keep;
     record("request");
-    const result = await powerRequest(channel, id);
-    record(result.kind, result.code);
-    if (result.kind === "success") record("recoveredHour");
-    const retryable = result.code === 0 || (result.code >= 500 && result.code < 600);
-    return { ...previous, attempts: previous.attempts + 1, nextAt: now + RETRY_DELAY, done: !retryable };
+    const kind = ["success", "failure"].includes(result?.kind) ? result.kind : "unknown";
+    record(kind, result?.code, kind === "success" ? amount : null, result?.source);
+    if (kind === "success") record("recoveredHour");
+    item.attempts++;
+    item.nextAt = now + RETRY_DELAY;
+    item.done = !(result?.source === "network" || (result?.source === "http" && result.code >= 500 && result.code < 600));
+    return keep;
   }
 
   function logFlow(row, kind, at, amount = null, balance = null) {
@@ -267,13 +281,18 @@
 
   function addPowerEvents(row, events) {
     row.counts ??= {};
-    for (const {kind, hidden, away, code, at, amount} of events) {
+    for (const {kind, hidden, away, code, at, amount, viaList, source} of events) {
       if (kind === "prediction") continue;
       if (kind === "success") {
         row.lastHourAt = Math.max(at, row.lastHourAt || 0);
-        logFlow(row, "hourly", at, amount);
+        logFlow(row, viaList ? "listHourly" : "hourly", at, amount);
       }
-      if (["hour", "pendingHour", "failure", "unknown"].includes(kind)) logFlow(row, kind, at);
+      if (["hour", "pendingHour", "failure", "unknown"].includes(kind)) {
+        logFlow(row, kind, at);
+        if (kind === "failure" || kind === "unknown") {
+          Object.assign(row.flow[row.flow.length - 1], { viaList: !!viaList, source, code });
+        }
+      }
       if (kind === "five" && (!row.lastFiveAt || at - row.lastFiveAt > 30000)) {
         row.lastFiveAt = at;
         logFlow(row, "five", at, amount);
@@ -314,7 +333,7 @@
         continue;
       }
       bet.nextAt = now + 55000;
-      const { content, code } = await powerRequest(row.channel, null, "/predictions/" + bet.id + "?fields=participation");
+      const { content, code } = await powerRequest(row.channel, "/predictions/" + bet.id + "?fields=participation");
       if (code === 401 || code === 403 || (content?.predictionId != null && String(content.predictionId) !== bet.id)) {
         logFlow(row, "unsettled", now);
         bet.done = true;
@@ -335,7 +354,7 @@
         logFlow(row, won ? "won" : "lost", now, won);
         bet.done = true;
       } else if (code === 404 || ["CANCELLED", "CANCELED"].includes(content?.status)) {
-        results ??= (await powerRequest(row.channel, null, "/predictions/result")).content?.data || [];
+        results ??= (await powerRequest(row.channel, "/predictions/result")).content?.data || [];
         const cancelled = Array.isArray(results) && results.find(r => String(r?.predictionId) === bet.id &&
           r.status !== "COMPLETED" && Number.isSafeInteger(r.refundedPowers) && r.refundedPowers > 0);
         if (cancelled) {
@@ -379,24 +398,27 @@
     const now = Date.now();
     let changed = false;
     await Promise.all([...statuses].map(async ([channel, status]) => {
-      const previous = pendingHours.find(item => item.channel === channel);
+      const previous = pendingHours.filter(item => item.channel === channel);
       if (!status) {
         if (settings.comparePower) active.push(...powerContinuity.filter(key => key.startsWith(channel + ":")));
-        if (previous && settings.autoClaimPower) pending.push(previous);
+        if (settings.autoClaimPower) pending.push(...previous);
         return;
       }
       const closed = status.status === "CLOSE";
       let row = powerReports.find(r => r.channel === channel &&
         (status.liveId ? r.liveId === status.liveId : !r.closed));
       if (closed && (!row || row.closed || now - row.at > 180000)) return;
-      if (!closed && !samples.has(channel)) return;
+      if (!closed && !samples.has(channel)) {
+        if (settings.autoClaimPower) pending.push(...previous);
+        return;
+      }
       const sample = samples.get(channel);
       const key = channel + ":" + (status.liveId || row?.liveId);
       if (closed && !continuing.has(key)) return;
       const { content } = await powerRequest(channel);
       if (settings.autoClaimPower && !closed) {
         const next = content ? await recoverHourly(channel, status.liveId, sample, content, previous) : previous;
-        if (next) pending.push(next);
+        pending.push(...next);
       }
       if (!settings.comparePower) return;
       if (!row) {
@@ -483,8 +505,8 @@
           sample.played = Math.max(sample.played, page.played);
           if (!page.ended && !sample.tabId && !tab.incognito) {
             sample.tabId = tab.id;
-            sample.hidden = page.hidden;
-            sample.away = page.away;
+            sample.hidden = tab.active === false || page.hidden;
+            sample.away = !sample.hidden && page.away;
           }
           if (page.events) sample.events.push(...page.events);
           samples.set(channelId, sample);

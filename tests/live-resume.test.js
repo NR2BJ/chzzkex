@@ -194,23 +194,30 @@ test("disabling comparison keeps automatic claims without saving balances", asyn
 });
 
 async function hourlyRuntime(local = {}) {
+  const page = contentRuntime({ resume:null });
   const r = backgroundRuntime({
     local: { autoResumeLive: false, ...local },
     tabs: [1, 2].map(id => ({ id, url: liveUrl(), status: "complete" })),
-    messageHandler: (_, message) => message.type === "live-page-state"
-      ? { channelId: "streamer", played: 60, hidden: true, events: r.events || [] } : undefined
+    messageHandler: (_, message) => {
+      if (message.type === "live-page-state") return { channelId:"streamer", played:60, hidden:true, events:r.events || [] };
+      if (message.type === "claim-hourly") return new Promise(resolve =>
+        page.api.runtime.onMessage.emit(message, { id:page.api.runtime.id }, resolve));
+    }
   });
   await flush();
   r.data = r.api.storage.session.data;
   r.power = { channelId: "streamer", amount: 1000,
     claims: [{ claimId: "hour-1", claimType: "WATCH_1_HOUR", amount: 120 }] };
   r.puts = [];
+  page.api.storage.local = r.api.storage.local;
+  page.setFetch(async (url, options) => {
+    assert.equal(options.method, "PUT");
+    assert.equal(options.credentials, "include");
+    r.puts.push(url);
+    if (r.error) return { ok: false, status: r.error };
+    return { ok:true, json:async () => ({code:r.apiError || 200, content:{amount:1120}}) };
+  });
   r.setFetch(async (url, options) => {
-    if (options.method === "PUT") {
-      r.puts.push(url);
-      if (r.error) return { ok: false, status: r.error };
-      return { ok: true, json: async () => ({ code: 200, content: { amount: 120 } }) };
-    }
     if (url.endsWith("/log-power")) {
       r.onRead?.();
       return { ok: true, json: async () => ({ code: 200, content: structuredClone(r.power) }) };
@@ -218,7 +225,7 @@ async function hourlyRuntime(local = {}) {
     return { ok: true, json: async () => ({ code: 200, content: { status: "OPEN", liveId: 101 } }) };
   });
   r.advance = async () => {
-    if (r.data.pendingHours?.length) r.data.pendingHours[0].nextAt = 0;
+    for (const item of r.data.pendingHours || []) item.nextAt = 0;
     await r.tick();
   };
   return r;
@@ -237,9 +244,22 @@ test("two hidden tabs immediately claim a listed hourly reward once without a bu
   }
   assert.equal(counts.click, undefined);
   const row = r.api.storage.local.data.powerReports[0];
-  assert.equal(row.flow.filter(e => e.kind === "hourly").length, 1);
-  assert.equal(row.flow.find(e => e.kind === "hourly").amount, 120);
+  assert.equal(row.flow.filter(e => e.kind === "listHourly").length, 1);
+  assert.equal(row.flow.find(e => e.kind === "listHourly").amount, 120);
+  assert.ok(!r.calls.fetch.some(([,opts]) => opts.method === "PUT"));
   assert.ok(row.lastHourAt > 0);
+});
+
+test("an unselected tab counts as hidden for list recovery even when the page reports visible", async () => {
+  const r = await hourlyRuntime();
+  r.tabMap.get(1).active = false;
+  const send = r.api.tabs.sendMessage;
+  r.api.tabs.sendMessage = async (id, message) => {
+    const reply = await send(id, message);
+    return message.type === "live-page-state" ? {...reply, hidden:false, away:true} : reply;
+  };
+  await r.tick();
+  assert.deepEqual(r.api.storage.local.data.powerReports[0].counts.recoveredHour, {total:1,hidden:1,away:0});
 });
 
 test("unrelated rewards and mismatched channels are skipped on first sight", async () => {
@@ -309,6 +329,58 @@ test("hourly recovery retries a server outage once after a delay, never an acces
     assert.equal(r.api.storage.local.data.powerReports[0].lastProblem.code, status);
     assert.equal(r.api.storage.local.data.powerReports[0].counts.recoveredHour, undefined);
   }
+});
+
+test("a denied reward does not block a second listed hour, even if both stay visible", async () => {
+  const r = await hourlyRuntime();
+  r.error = 403;
+  await r.tick();
+  r.error = 0;
+  r.power.claims.push({ ...r.power.claims[0], claimId:"hour-2" });
+  await r.tick();
+  await r.tick();
+  r.power.claims = [];
+  await r.tick();
+  r.power.claims = [{claimId:"hour-1",claimType:"WATCH_1_HOUR",amount:120}];
+  await r.tick();
+  assert.deepEqual(r.puts.map(url => url.split("/").at(-1)), ["hour-1","hour-2"]);
+  const row = r.api.storage.local.data.powerReports[0];
+  assert.equal(row.counts.pendingHour.total, 2);
+  assert.equal(row.counts.recoveredHour.hidden, 1);
+  const failure = row.flow.find(e => e.kind === "failure");
+  assert.equal(failure.source,"http");
+  assert.equal(failure.code,403);
+  assert.equal(failure.viaList,true);
+  assert.doesNotMatch(JSON.stringify(row), /hour-1|hour-2/);
+});
+
+test("a refusal in an HTTP 200 body is never counted as a success", async () => {
+  const r = await hourlyRuntime();
+  r.apiError = 403;
+  await r.tick();
+  await r.advance();
+  assert.equal(r.puts.length,1);
+  const row = r.api.storage.local.data.powerReports[0];
+  const failure = row.flow.find(e => e.kind === "failure");
+  assert.equal(failure.source,"api");
+  assert.equal(failure.code,403);
+  assert.equal(row.counts.success, undefined);
+});
+
+test("the isolated handler ignores foreign messages and rejects a changed channel or disabled setting", async () => {
+  const c = contentRuntime({resume:null});
+  let requests = 0;
+  c.setFetch(() => {requests++;});
+  const claim = {type:"claim-hourly", channelId:"streamer", claimId:"hour-1"};
+  const sender = {id:c.api.runtime.id};
+  const send = msg => new Promise(resolve => c.api.runtime.onMessage.emit(msg,sender,resolve));
+  assert.equal(c.api.runtime.onMessage.emit(claim,{id:"other"},assert.fail)[0],false);
+  assert.equal(c.api.runtime.onMessage.emit(claim,{...sender,tab:{}},assert.fail)[0],false);
+  assert.ok((await send({...claim,claimId:"../other"})).skipped);
+  assert.ok((await send({...claim,channelId:"elsewhere"})).skipped);
+  c.api.storage.local.data.autoClaimPower = false;
+  assert.ok((await send(claim)).skipped);
+  assert.equal(requests,0);
 });
 
 test("old diagnostic cleanup failure cannot prevent playback recovery", async () => {
@@ -465,17 +537,18 @@ function contentRuntime({ resume = { channelId: "streamer", token: "101:0" }, pl
     play() { this.paused = false; return Promise.resolve(); }
   };
   const api = {
-    runtime: { onMessage: event(), async sendMessage(message) { messages.push(message); return message.type === "resume-state" ? resume : { ok: true }; } },
-    storage: { onChanged: event() }
+    runtime: { id:"extension-id", onMessage: event(), async sendMessage(message) { messages.push(message); return message.type === "resume-state" ? resume : { ok: true }; } },
+    storage: { local:storage(), onChanged: event() }
   };
-  const location = { pathname: "/live/streamer" };
+  const location = { origin:"https://chzzk.naver.com", pathname: "/live/streamer" };
+  let pageFetch;
   let videos = [video];
   const window = { addEventListener(name, fn) { listeners.set(name, fn); }, postMessage() {} };
   const document = { visibilityState: "visible", hasFocus: () => false, querySelector: query,
     querySelectorAll(selector) { return selector === "video" ? videos : players; },
     addEventListener(name, fn) { listeners.set(name, fn); } };
   vm.runInNewContext(content, {
-    chrome: api, location, Date: clock, console,
+    chrome: api, location, Date: clock, console, fetch:(...args)=>pageFetch(...args), AbortController, setTimeout, clearTimeout,
     setInterval(fn) { const id = Symbol(); intervals.set(id, fn); return id; },
     clearInterval(id) { intervals.delete(id); },
     MutationObserver: class { constructor(fn) { this.fn = fn; observers.push(this); } observe() {} disconnect() { this.stopped = true; } },
@@ -483,7 +556,8 @@ function contentRuntime({ resume = { channelId: "streamer", token: "101:0" }, pl
     document,
     window
   });
-  return { api, location, video, messages, intervals, observers, listeners, window, document, setVideos(next) { videos = next; } };
+  return { api, location, video, messages, intervals, observers, listeners, window, document,
+    setFetch(fn) { pageFetch = fn; }, setVideos(next) { videos = next; } };
 }
 
 

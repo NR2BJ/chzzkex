@@ -162,7 +162,44 @@
     tick();
   }
 
+  // 확장 내부 메시지만 받는다. 페이지에는 수령 번호와 응답 본문을 전달하지 않는다.
+  async function claimHourly({ channelId: channel, claimId }) {
+    if (location.origin !== "https://chzzk.naver.com" || !channel || channel !== channelId() ||
+        typeof claimId !== "string" || !/^[\w-]{1,160}$/.test(claimId)) return { skipped: true };
+    const { autoClaimPower } = await api.storage.local.get({ autoClaimPower: true });
+    if (!autoClaimPower || channel !== channelId()) return { skipped: true };
+    if (powerChannel === channel && powerEvents.some(event =>
+      ["click", "request", "success"].includes(event.kind) && Date.now() - event.at < 5000)) {
+      return { skipped: true };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const url = "https://api.chzzk.naver.com/service/v1/channels/" + channel + "/log-power/claims/" + claimId;
+      const response = await fetch(url, {
+        method: "PUT", credentials: "include", cache: "no-store", redirect: "error", signal: controller.signal
+      });
+      if (!response.ok) return { kind: "failure", code: response.status, source: "http" };
+      const body = await response.json().catch(() => null);
+      if (Number.isInteger(body?.code) && body.code !== 200) {
+        return { kind: "failure", code: body.code, source: "api" };
+      }
+      if (body?.code !== 200 || !Number.isSafeInteger(body.content?.amount) || body.content.amount < 0 ||
+          (body.content.channelId && body.content.channelId !== channel)) return { kind: "unknown" };
+      return { kind: "success" };
+    } catch {
+      return { kind: "failure", code: 0, source: "network" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === "claim-hourly") {
+      if (!api.runtime.id || sender.id !== api.runtime.id || sender.tab) return false;
+      claimHourly(message).then(sendResponse, () => sendResponse({ skipped: true }));
+      return true;
+    }
     if (message?.type === "recover-stall") {
       if (message.channelId === channelId() && pageState(false).stalled) {
         if (progress.element.muted) {

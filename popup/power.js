@@ -41,17 +41,22 @@ if (typeof module === "object") {
     const pending = row.predictions?.filter(b => !b.done).length || 0;
     el("powerBet").textContent = `참여 ${number(stake)} · 당첨 ${number(won)} · 환급 ${number(refund)}` +
       (pending ? ` · 정산 대기 ${pending}건` : "");
-    const labels = { resume: "측정 재개", five: "5분 적립 알림", hourly: "1시간 수령", stake: "승부예측 참여",
+    const labels = { resume: "측정 재개", five: "5분 적립 알림", hourly: "1시간 수령", listHourly: "목록 수령 성공", stake: "승부예측 참여",
       won: "승부예측 당첨", lost: "승부예측 미당첨", refund: "승부예측 환급",
       cancel: "환급 (원금 미확인)", unsettled: "정산 미확인", hour: "1시간 수령 안내",
       pendingHour: "미수령 목록 발견", failure: "수령 실패", unknown: "수령 응답 미확인" };
     const entries = [...(row.flow || [])].reverse().sort((a, b) => b.at - a.at);
     const history = el("powerHistory");
-    history.replaceChildren(...entries.map(({ kind, at, amount, balance }) => {
+    history.replaceChildren(...entries.map(({ kind, at, amount, balance, viaList, source, code }) => {
       const line = document.createElement("div");
       line.className = kind;
-      const label = kind === "balance" ? "잔액 " + number(balance) : labels[kind];
-      const valueText = amount != null ? signed(amount) : ["five", "hourly"].includes(kind) ? "금액 미확인" : "";
+      let label = kind === "balance" ? "잔액 " + number(balance) : labels[kind];
+      let valueText = amount != null ? signed(amount) : ["five", "hourly"].includes(kind) ? "금액 미확인" : "";
+      if (kind === "failure" || kind === "unknown") {
+        if (viaList) label = "목록 " + label;
+        const prefix = source === "http" ? "HTTP " : source === "api" ? "API " : "코드 ";
+        if (code != null) valueText = code === 0 ? "통신 오류" : prefix + code;
+      }
       for (const value of [clock.format(at), label, valueText]) {
         const span = document.createElement("span");
         span.textContent = value;
